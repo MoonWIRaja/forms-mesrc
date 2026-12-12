@@ -5,6 +5,7 @@ import { useCallback, useEffect, useState } from "react";
 import AdminPermissionsModal from "@/components/AdminPermissionsModal";
 import ChunkLoader from "@/components/ChunkLoader";
 import InvitationManager from "@/components/InvitationManager";
+import { PixelTrashIcon, PixelWarningIcon } from "@/components/PixelIcons";
 import type { AdminPermissionsRow } from "@/lib/form-types";
 import { getSupabase, type AppRole, type UserProfile } from "@/lib/supabase";
 
@@ -16,6 +17,7 @@ interface MemberProfile {
   role: AppRole;
   is_active: boolean;
   created_at: string;
+  deleted_at?: string | null;
 }
 
 function defaultAdminPermissions(profileId: string): AdminPermissionsRow {
@@ -44,6 +46,10 @@ export default function UsersDirectoryPage() {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<MemberProfile | null>(null);
+  const [deleteConfirmText, setDeleteConfirmText] = useState("");
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const loadData = useCallback(async () => {
     try {
@@ -59,7 +65,7 @@ export default function UsersDirectoryPage() {
       ]);
 
       setProfile((myProf as UserProfile | null) ?? null);
-      setUsers((allUsers as MemberProfile[] | null) ?? []);
+      setUsers(((allUsers as MemberProfile[] | null) ?? []).filter((u) => !u.deleted_at));
       if (!permsRes.error && permsRes.data) {
         const map: Record<string, AdminPermissionsRow> = {};
         for (const row of permsRes.data as AdminPermissionsRow[]) {
@@ -114,6 +120,27 @@ export default function UsersDirectoryPage() {
       setActionError(err instanceof Error ? err.message : "Failed to update user status.");
     } finally {
       setBusyId(null);
+    }
+  }
+
+  async function handleDeleteUser() {
+    if (!deleteTarget) return;
+    setDeleteBusy(true);
+    setDeleteError(null);
+    try {
+      const supabase = getSupabase();
+      const { error } = await supabase.rpc("delete_user_account", { p_user: deleteTarget.id });
+      if (error) throw error;
+      setActionSuccess(`User ${deleteTarget.email} has been deleted.`);
+      setActionError(null);
+      setDeleteTarget(null);
+      await loadData();
+    } catch (err) {
+      setDeleteError(
+        err instanceof Error ? err.message : String((err as { message?: string })?.message ?? err),
+      );
+    } finally {
+      setDeleteBusy(false);
     }
   }
 
@@ -397,6 +424,21 @@ export default function UsersDirectoryPage() {
                               ) : (
                                 <span style={{ fontSize: "0.8rem", color: "var(--muted)" }}>—</span>
                               )}
+                              {!isSelf && canManage && !u.is_active && (
+                                <button
+                                  type="button"
+                                  className="pixel-paper-btn compact danger"
+                                  disabled={busyId === u.id}
+                                  onClick={() => {
+                                    setDeleteTarget(u);
+                                    setDeleteConfirmText("");
+                                    setDeleteError(null);
+                                  }}
+                                >
+                                  <PixelTrashIcon size={12} />
+                                  <span>Delete</span>
+                                </button>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -567,6 +609,63 @@ export default function UsersDirectoryPage() {
             setActionSuccess(`Permissions updated for ${editingPermUser.email}.`);
           }}
         />
+      )}
+      {deleteTarget && (
+        <div className="pixel-modal-backdrop" role="dialog" aria-modal="true" aria-label="Delete User">
+          <div className="pixel-modal-card" style={{ maxWidth: "480px" }}>
+            <div className="pixel-modal-header">
+              <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", color: "#b42318" }}>
+                <PixelWarningIcon size={20} />
+                <h2 style={{ margin: 0, fontSize: "1.05rem" }}>Delete User Account</h2>
+              </div>
+            </div>
+            <p className="notice" style={{ margin: "0.25rem 0 0.75rem" }}>
+              You are about to delete <strong>{deleteTarget.display_name || deleteTarget.email}</strong> (
+              {deleteTarget.email}).
+            </p>
+            <p className="notice" style={{ margin: "0 0 0.75rem" }}>
+              The account will be removed from the member list and can no longer sign in. Their past
+              submissions, tickets and history are kept for your records. This cannot be undone from
+              this page.
+            </p>
+            <label className="stack" style={{ gap: "0.3rem", marginBottom: "0.75rem" }}>
+              <span style={{ fontSize: "0.8rem", fontWeight: 700 }}>
+                Type <code>DELETE</code> to confirm
+              </span>
+              <input
+                type="text"
+                autoFocus
+                value={deleteConfirmText}
+                onChange={(e) => setDeleteConfirmText(e.target.value)}
+                placeholder="DELETE"
+              />
+            </label>
+            {deleteError && (
+              <p className="notice" style={{ color: "#b42318", margin: "0 0 0.75rem" }}>
+                {deleteError}
+              </p>
+            )}
+            <div className="row-actions" style={{ justifyContent: "flex-end", gap: "0.5rem", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="pixel-paper-btn compact"
+                disabled={deleteBusy}
+                onClick={() => setDeleteTarget(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="pixel-paper-btn compact danger"
+                disabled={deleteBusy || deleteConfirmText.trim().toUpperCase() !== "DELETE"}
+                onClick={() => void handleDeleteUser()}
+              >
+                <PixelTrashIcon size={12} />
+                <span>{deleteBusy ? "Deleting..." : "Delete User"}</span>
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
