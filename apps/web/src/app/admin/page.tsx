@@ -6,12 +6,15 @@ import ChunkLoader from "@/components/ChunkLoader";
 import {
   PixelArrowLeftIcon,
   PixelArrowRightIcon,
+  PixelCheckIcon,
   PixelDateIcon,
   PixelLockIcon,
   PixelQuestionsIcon,
   PixelSaveIcon,
   PixelShieldAlertIcon,
   PixelStarIcon,
+  PixelTrashIcon,
+  PixelWarningIcon,
 } from "@/components/PixelIcons";
 import {
   FORM_CATEGORIES,
@@ -86,6 +89,22 @@ interface MultiPageLeaderboardEntry {
   sumTotal: number;
   perCriterionAvg: Record<string, number>;
   ballots: JudgePageBallot[];
+}
+
+interface DeleteRequestMeta {
+  id: string;
+  submission_id: string | null;
+  requested_by: string | null;
+  reason: string | null;
+  created_at: string;
+}
+
+type DeleteDialogMode = "delete" | "request" | "approve" | "reject";
+
+interface DeleteDialogState {
+  mode: DeleteDialogMode;
+  sub: AdminSubmissionRow;
+  request?: DeleteRequestMeta;
 }
 
 function toLocalDateKey(isoStr: string | null): string {
@@ -185,6 +204,12 @@ export default function AdminPage() {
   const [selectedSub, setSelectedSub] = useState<AdminSubmissionRow | null>(null);
   const [selectedParticipantKey, setSelectedParticipantKey] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [deleteRequests, setDeleteRequests] = useState<Record<string, DeleteRequestMeta>>({});
+  const [deleteDialog, setDeleteDialog] = useState<DeleteDialogState | null>(null);
+  const [deleteConfirmText, setDeleteConfirmText] = useState("");
+  const [deleteReason, setDeleteReason] = useState("");
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -201,6 +226,7 @@ export default function AdminPage() {
           { data: uRows },
           { data: vRows },
           { data: tRows },
+          { data: dRows },
         ] = await Promise.all([
           supabase.from("profiles").select("*").eq("id", uid).maybeSingle(),
           supabase
@@ -216,6 +242,10 @@ export default function AdminPage() {
           supabase.from("profiles").select("id,email,display_name,phone"),
           supabase.from("form_versions").select("form_id,version_number,schema_json,theme_json"),
           supabase.from("tickets").select("id,submission_id,status,kind"),
+          supabase
+            .from("submission_delete_requests")
+            .select("id,submission_id,requested_by,reason,created_at")
+            .eq("status", "pending"),
         ]);
         if (!active) return;
         setProfile((prof as UserProfile | null) ?? null);
@@ -239,6 +269,12 @@ export default function AdminPage() {
           if (t.submission_id) tMap[t.submission_id] = t;
         }
         setTicketsBySubId(tMap);
+
+        const dMap: Record<string, DeleteRequestMeta> = {};
+        for (const d of (dRows as DeleteRequestMeta[] | null) ?? []) {
+          if (d.submission_id) dMap[d.submission_id] = d;
+        }
+        setDeleteRequests(dMap);
       } finally {
         if (active) setLoading(false);
       }
@@ -279,6 +315,115 @@ export default function AdminPage() {
   }
 
   const todayKey = getLocalNowParts().date;
+  const isMaintenance = profile.role === "maintenance";
+
+  function openDeleteDialog(mode: DeleteDialogMode, sub: AdminSubmissionRow) {
+    setDeleteDialog({ mode, sub, request: deleteRequests[sub.id] });
+    setDeleteConfirmText("");
+    setDeleteReason("");
+    setDeleteError(null);
+  }
+
+  async function runDeleteAction() {
+    if (!deleteDialog) return;
+    const { mode, sub, request } = deleteDialog;
+    setDeleteBusy(true);
+    setDeleteError(null);
+    try {
+      const supabase = getSupabase();
+      const reason = deleteReason.trim() || null;
+      const { error } =
+        mode === "delete"
+          ? await supabase.rpc("delete_submission", { p_submission: sub.id, p_reason: reason })
+          : mode === "request"
+            ? await supabase.rpc("request_submission_delete", { p_submission: sub.id, p_reason: reason })
+            : await supabase.rpc("decide_submission_delete", {
+                p_request: request?.id,
+                p_approve: mode === "approve",
+              });
+      if (error) throw error;
+
+      if (mode === "delete" || mode === "approve") {
+        setSubmissions((prev) => prev.filter((s) => s.id !== sub.id));
+        if (selectedSub?.id === sub.id) setSelectedSub(null);
+      }
+      setDeleteRequests((prev) => {
+        const next = { ...prev };
+        if (mode === "request") {
+          next[sub.id] = {
+            id: next[sub.id]?.id ?? "",
+            submission_id: sub.id,
+            requested_by: profile?.id ?? null,
+            reason,
+            created_at: new Date().toISOString(),
+          };
+        } else {
+          delete next[sub.id];
+        }
+        return next;
+      });
+      setDeleteDialog(null);
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : String((err as { message?: string })?.message ?? err));
+    } finally {
+      setDeleteBusy(false);
+    }
+  }
+
+  function renderDeleteControls(sub: AdminSubmissionRow) {
+    const pending = deleteRequests[sub.id];
+    if (isMaintenance) {
+      return (
+        <>
+          {pending && (
+            <>
+              <span className="pixel-stamp-badge draft" title={pending.reason ?? undefined}>
+                DELETE REQUESTED
+              </span>
+              <button
+                type="button"
+                className="pixel-paper-btn compact danger"
+                onClick={() => openDeleteDialog("approve", sub)}
+              >
+                <PixelCheckIcon size={12} />
+                <span>Approve</span>
+              </button>
+              <button
+                type="button"
+                className="pixel-paper-btn compact"
+                onClick={() => openDeleteDialog("reject", sub)}
+              >
+                <span>Reject</span>
+              </button>
+            </>
+          )}
+          {!pending && (
+            <button
+              type="button"
+              className="pixel-paper-btn compact danger"
+              onClick={() => openDeleteDialog("delete", sub)}
+            >
+              <PixelTrashIcon size={12} />
+              <span>Delete</span>
+            </button>
+          )}
+        </>
+      );
+    }
+    if (pending) {
+      return <span className="pixel-stamp-badge draft">PENDING DELETE APPROVAL</span>;
+    }
+    return (
+      <button
+        type="button"
+        className="pixel-paper-btn compact danger"
+        onClick={() => openDeleteDialog("request", sub)}
+      >
+        <PixelTrashIcon size={12} />
+        <span>Delete</span>
+      </button>
+    );
+  }
   const activeForm = selectedFormId ? formsMap[selectedFormId] : null;
   const activeFormVer = activeForm
     ? versionsMap[
@@ -782,7 +927,7 @@ export default function AdminPage() {
                           style={{ backgroundColor: accent }}
                           onClick={() => {
                             setSelectedFormId(f.id);
-                            setSelectedDate(fCat === "company_forms" ? todayKey : "");
+                            setSelectedDate(todayKey);
                             setSelectedSub(null);
                             setSelectedParticipantKey(null);
                           }}
@@ -1301,6 +1446,7 @@ export default function AdminPage() {
                                   {selectedSub?.id === sub.id ? "Hide Report" : "Read Report"}
                                 </span>
                               </button>
+                              {renderDeleteControls(sub)}
                             </td>
                           </tr>
                         );
@@ -1409,6 +1555,7 @@ export default function AdminPage() {
                                       : "View Answers"}
                                 </span>
                               </button>
+                              {renderDeleteControls(sub)}
                             </td>
                           </tr>
                         );
@@ -1576,6 +1723,117 @@ export default function AdminPage() {
           )}
         </section>
       )}
+      {deleteDialog && (() => {
+        const { mode, sub, request } = deleteDialog;
+        const owner = usersMap[sub.user_id];
+        const ownerLabel = owner?.display_name || owner?.email || sub.user_id.slice(0, 8);
+        const needsTyped = mode === "delete" || mode === "approve";
+        const canConfirm = !deleteBusy && (!needsTyped || deleteConfirmText.trim().toUpperCase() === "DELETE");
+        const title =
+          mode === "delete"
+            ? "Delete Submission"
+            : mode === "request"
+              ? "Request Submission Deletion"
+              : mode === "approve"
+                ? "Approve Delete Request"
+                : "Reject Delete Request";
+        const requester = request?.requested_by ? usersMap[request.requested_by] : undefined;
+        return (
+          <div className="pixel-modal-backdrop" role="dialog" aria-modal="true" aria-label={title}>
+            <div className="pixel-modal-card" style={{ maxWidth: "480px" }}>
+              <div className="pixel-modal-header">
+                <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", color: "#b42318" }}>
+                  <PixelWarningIcon size={20} />
+                  <h2 style={{ margin: 0, fontSize: "1.05rem" }}>{title}</h2>
+                </div>
+              </div>
+              <p className="notice" style={{ margin: "0.25rem 0 0.75rem" }}>
+                Submission by <strong>{ownerLabel}</strong> on{" "}
+                {new Date(sub.submitted_at ?? sub.created_at).toLocaleString()}
+                {activeForm ? <> in <strong>{activeForm.title}</strong></> : null}.
+              </p>
+              {mode === "delete" && (
+                <p className="notice" style={{ margin: "0 0 0.75rem" }}>
+                  This removes the submission from all reports and scoreboards. A backup copy is kept in the
+                  maintenance archive.
+                </p>
+              )}
+              {mode === "request" && (
+                <p className="notice" style={{ margin: "0 0 0.75rem" }}>
+                  Admins cannot delete directly. This sends a request to Maintenance, who must approve it
+                  before the submission is removed.
+                </p>
+              )}
+              {(mode === "approve" || mode === "reject") && (
+                <p className="notice" style={{ margin: "0 0 0.75rem" }}>
+                  Requested by <strong>{requester?.display_name || requester?.email || "an admin"}</strong>
+                  {request?.reason ? <> &mdash; reason: &ldquo;{request.reason}&rdquo;</> : null}
+                </p>
+              )}
+              {(mode === "delete" || mode === "request") && (
+                <label className="stack" style={{ gap: "0.3rem", marginBottom: "0.75rem" }}>
+                  <span style={{ fontSize: "0.8rem", fontWeight: 700 }}>Reason (optional)</span>
+                  <input
+                    type="text"
+                    maxLength={500}
+                    value={deleteReason}
+                    onChange={(e) => setDeleteReason(e.target.value)}
+                    placeholder="e.g. duplicate / test entry"
+                  />
+                </label>
+              )}
+              {needsTyped && (
+                <label className="stack" style={{ gap: "0.3rem", marginBottom: "0.75rem" }}>
+                  <span style={{ fontSize: "0.8rem", fontWeight: 700 }}>
+                    Type <code>DELETE</code> to confirm
+                  </span>
+                  <input
+                    type="text"
+                    autoFocus
+                    value={deleteConfirmText}
+                    onChange={(e) => setDeleteConfirmText(e.target.value)}
+                    placeholder="DELETE"
+                  />
+                </label>
+              )}
+              {deleteError && (
+                <p className="notice" style={{ color: "#b42318", margin: "0 0 0.75rem" }}>
+                  {deleteError}
+                </p>
+              )}
+              <div className="row-actions" style={{ justifyContent: "flex-end", gap: "0.5rem", flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="pixel-paper-btn compact"
+                  disabled={deleteBusy}
+                  onClick={() => setDeleteDialog(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className={`pixel-paper-btn compact ${mode === "reject" ? "primary" : "danger"}`}
+                  disabled={!canConfirm}
+                  onClick={runDeleteAction}
+                >
+                  {mode !== "reject" && <PixelTrashIcon size={12} />}
+                  <span>
+                    {deleteBusy
+                      ? "Working..."
+                      : mode === "delete"
+                        ? "Delete Permanently"
+                        : mode === "request"
+                          ? "Send Request"
+                          : mode === "approve"
+                            ? "Approve & Delete"
+                            : "Reject Request"}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }
