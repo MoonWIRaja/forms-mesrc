@@ -38,6 +38,7 @@ revoke all on public.submission_delete_requests, public.deleted_submissions_arch
 grant select on public.submission_delete_requests, public.deleted_submissions_archive to authenticated;
 
 -- Maintenance sees every request; an admin sees the requests they filed.
+drop policy if exists submission_delete_requests_read on public.submission_delete_requests;
 create policy submission_delete_requests_read on public.submission_delete_requests
   for select to authenticated
   using (
@@ -45,6 +46,7 @@ create policy submission_delete_requests_read on public.submission_delete_reques
     or requested_by = (select auth.uid())
   );
 
+drop policy if exists deleted_submissions_archive_read on public.deleted_submissions_archive;
 create policy deleted_submissions_archive_read on public.deleted_submissions_archive
   for select to authenticated
   using ((select private.current_app_role()) = 'maintenance');
